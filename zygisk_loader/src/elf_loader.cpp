@@ -265,7 +265,7 @@ bool PayloadHandle::load_from_fd(int lib_fd, const char* soname) {
         return false;
     }
 
-    if (ProcMapsAudit::is_soname_loaded("pool_telemetry")) {
+    if (ProcMapsAudit::is_soname_loaded("libpool_telemetry.so")) {
         __android_log_print(ANDROID_LOG_WARN, kLogTag,
                             "libpool_telemetry.so already present in dl_iterate_phdr; skipping duplicate load");
         return false;
@@ -279,10 +279,10 @@ bool PayloadHandle::load_from_fd(int lib_fd, const char* soname) {
         return false;
     }
 
-    const MapsEnumSummary before = ProcMapsAudit::scan_maps("pool_telemetry", "zygisk");
+    const MapsEnumSummary before = ProcMapsAudit::scan_maps("libpool_telemetry.so", "zygisk");
     if (before.payload_regions > 0) {
         __android_log_print(ANDROID_LOG_WARN, kLogTag,
-                            "/proc/self/maps already lists %zu pool_telemetry regions; skipping",
+                            "/proc/self/maps already lists %zu libpool_telemetry.so regions; skipping",
                             before.payload_regions);
         return false;
     }
@@ -304,7 +304,7 @@ bool PayloadHandle::load_from_fd(int lib_fd, const char* soname) {
     handle_ = loaded;
     audit_ = std::move(audit);
 
-    const MapsEnumSummary after = ProcMapsAudit::scan_maps("pool_telemetry", "zygisk");
+    const MapsEnumSummary after = ProcMapsAudit::scan_maps("libpool_telemetry.so", "zygisk");
     __android_log_print(ANDROID_LOG_INFO, kLogTag,
                         "Loaded %s via fd=%d handle=%p (phnum=%u load=%u align=%u maps: %zu->%zu, payload=%zu)",
                         soname, lib_fd, handle_,

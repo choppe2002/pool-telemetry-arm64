@@ -195,6 +195,114 @@ size_t HookEngine::hook_plt_symbol(
     return ctx.patched_count;
 }
 
+size_t HookEngine::hook_module_plt_by_base(
+    uintptr_t module_base,
+    std::string_view symbol_name,
+    void* replacement,
+    void** out_orig) {
+    if (module_base == 0 || symbol_name.empty() || replacement == nullptr) {
+        return 0;
+    }
+
+    const auto* ehdr = reinterpret_cast<const Elf64_Ehdr*>(module_base);
+    if (ehdr->e_ident[EI_MAG0] != ELFMAG0 ||
+        ehdr->e_ident[EI_MAG1] != ELFMAG1 ||
+        ehdr->e_ident[EI_MAG2] != ELFMAG2 ||
+        ehdr->e_ident[EI_MAG3] != ELFMAG3 ||
+        ehdr->e_ident[EI_CLASS] != ELFCLASS64 ||
+        ehdr->e_phnum == 0 ||
+        ehdr->e_phentsize != sizeof(Elf64_Phdr)) {
+        return 0;
+    }
+
+    const auto* phdrs = reinterpret_cast<const Elf64_Phdr*>(module_base + ehdr->e_phoff);
+    const Elf64_Dyn* dyn = nullptr;
+    for (Elf64_Half i = 0; i < ehdr->e_phnum; ++i) {
+        if (phdrs[i].p_type == PT_DYNAMIC) {
+            dyn = reinterpret_cast<const Elf64_Dyn*>(module_base + phdrs[i].p_vaddr);
+            break;
+        }
+    }
+    if (!dyn) {
+        return 0;
+    }
+
+    const Elf64_Sym* symtab = nullptr;
+    const char* strtab = nullptr;
+    const Elf64_Rela* jmprel = nullptr;
+    size_t jmprel_sz = 0;
+    const Elf64_Rela* rela = nullptr;
+    size_t rela_sz = 0;
+
+    auto resolve_dyn_ptr = [base = module_base](Elf64_Addr ptr) noexcept -> uintptr_t {
+        if (ptr == 0) return 0;
+        return (ptr < base) ? static_cast<uintptr_t>(base + ptr) : static_cast<uintptr_t>(ptr);
+    };
+
+    for (; dyn->d_tag != DT_NULL; ++dyn) {
+        switch (dyn->d_tag) {
+            case DT_SYMTAB:
+                symtab = reinterpret_cast<const Elf64_Sym*>(resolve_dyn_ptr(dyn->d_un.d_ptr));
+                break;
+            case DT_STRTAB:
+                strtab = reinterpret_cast<const char*>(resolve_dyn_ptr(dyn->d_un.d_ptr));
+                break;
+            case DT_JMPREL:
+                jmprel = reinterpret_cast<const Elf64_Rela*>(resolve_dyn_ptr(dyn->d_un.d_ptr));
+                break;
+            case DT_PLTRELSZ:
+                jmprel_sz = static_cast<size_t>(dyn->d_un.d_val);
+                break;
+            case DT_RELA:
+                rela = reinterpret_cast<const Elf64_Rela*>(resolve_dyn_ptr(dyn->d_un.d_ptr));
+                break;
+            case DT_RELASZ:
+                rela_sz = static_cast<size_t>(dyn->d_un.d_val);
+                break;
+            default:
+                break;
+        }
+    }
+    if (!symtab || !strtab) {
+        return 0;
+    }
+
+    size_t patched = 0;
+    auto scan_table = [&](const Elf64_Rela* table, size_t byte_size) {
+        if (!table || byte_size == 0) return;
+        const size_t count = byte_size / sizeof(Elf64_Rela);
+        for (size_t i = 0; i < count; ++i) {
+            const uint32_t r_type = ELF64_R_TYPE(table[i].r_info);
+            if (r_type != R_AARCH64_JUMP_SLOT && r_type != R_AARCH64_GLOB_DAT) {
+                continue;
+            }
+            const uint32_t sym_idx = ELF64_R_SYM(table[i].r_info);
+            const char* name = strtab + symtab[sym_idx].st_name;
+            if (!name || symbol_name != name) {
+                continue;
+            }
+            const uintptr_t got_slot = module_base + static_cast<uintptr_t>(table[i].r_offset);
+            void* old_fn = nullptr;
+            if (HookEngine::patch_pointer_atomic(got_slot, replacement, &old_fn)) {
+                if (out_orig && *out_orig == nullptr && old_fn != replacement) {
+                    *out_orig = old_fn;
+                }
+                ++patched;
+                __android_log_print(ANDROID_LOG_INFO, kLogTag,
+                                    "Hooked direct ELF PLT/GOT %s at base=0x%lx slot=0x%lx orig=%p",
+                                    name,
+                                    static_cast<unsigned long>(module_base),
+                                    static_cast<unsigned long>(got_slot),
+                                    old_fn);
+            }
+        }
+    };
+
+    scan_table(jmprel, jmprel_sz);
+    scan_table(rela, rela_sz);
+    return patched;
+}
+
 bool HookEngine::install_inline_arm64(
     uintptr_t target_addr,
     void* replacement,

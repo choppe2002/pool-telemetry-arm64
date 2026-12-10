@@ -33,6 +33,14 @@ public:
         void* replacement,
         void** out_orig);
 
+    // Patches GOT/PLT entries matching `symbol_name` directly by parsing the ELF64 headers
+    // mapped at `module_base` (handles custom-loaded modules absent from dl_iterate_phdr).
+    static size_t hook_module_plt_by_base(
+        uintptr_t module_base,
+        std::string_view symbol_name,
+        void* replacement,
+        void** out_orig);
+
     // Installs a 16-byte absolute ARM64 branch trampoline (LDR X16, #8; BR X16; .quad target).
     static bool install_inline_arm64(
         uintptr_t target_addr,

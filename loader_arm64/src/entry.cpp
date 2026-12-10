@@ -34,6 +34,7 @@ std::atomic<bool> g_stop_worker{false};
 std::atomic<bool> g_reload_requested{false};
 std::atomic<EglSwapBuffersFn> g_orig_egl_swap{nullptr};
 std::atomic<size_t> g_egl_hook_count{0};
+std::atomic<uintptr_t> g_target_module_base{0};
 
 std::mutex g_frame_mutex;
 TrajectoryFrame g_latest_frame;
@@ -52,10 +53,10 @@ std::string resolve_package_name() {
 
 std::string primary_config_path() {
     const std::string pkg = resolve_package_name();
-    if (!pkg.empty()) {
+    if (!pkg.empty() && pkg != "usap64" && pkg != "<pre-initialized>" && pkg.find('.') != std::string::npos) {
         return "/sdcard/Android/data/" + pkg + "/files/offsets.json";
     }
-    return "/data/local/tmp/offsets.json";
+    return "/sdcard/Android/data/com.miniclip.eightballpool/files/offsets.json";
 }
 
 bool load_offsets_with_fallback(GameMemoryReader& reader) {
@@ -80,6 +81,11 @@ EGLBoolean hooked_egl_swap_buffers(EGLDisplay dpy, EGLSurface surface) {
     eglQuerySurface(dpy, surface, EGL_HEIGHT, &surf_h);
 
     if (surf_w >= 480 && surf_h >= 320) {
+        static std::atomic<bool> logged_first_frame{false};
+        if (!logged_first_frame.exchange(true, std::memory_order_acq_rel)) {
+            __android_log_print(ANDROID_LOG_INFO, kLogTag,
+                                "First eglSwapBuffers render frame: %dx%d", surf_w, surf_h);
+        }
         ++fps_frame_counter;
         const auto now = std::chrono::steady_clock::now();
         const auto elapsed_ms =
@@ -120,19 +126,28 @@ EGLBoolean hooked_egl_swap_buffers(EGLDisplay dpy, EGLSurface surface) {
     return orig ? orig(dpy, surface) : EGL_FALSE;
 }
 
-void install_graphics_and_input_hooks() {
+void install_graphics_and_input_hooks(uintptr_t target_module_base = 0) {
     auto* repl_egl = reinterpret_cast<void*>(&hooked_egl_swap_buffers);
 
     void* orig_app = nullptr;
     const size_t app_count = HookEngine::hook_plt_symbol("", "eglSwapBuffers", repl_egl, &orig_app);
 
+    void* orig_direct = nullptr;
+    size_t direct_count = 0;
+    if (target_module_base != 0) {
+        g_target_module_base.store(target_module_base, std::memory_order_release);
+        direct_count = HookEngine::hook_module_plt_by_base(
+            target_module_base, "eglSwapBuffers", repl_egl, &orig_direct);
+    }
+
     void* orig_rt = nullptr;
     const size_t rt_count = HookEngine::hook_plt_symbol(
         "libandroid_runtime.so", "eglSwapBuffers", repl_egl, &orig_rt);
 
-    void* orig_ptr = (orig_app && orig_app != repl_egl) ? orig_app
-                   : (orig_rt && orig_rt != repl_egl)   ? orig_rt
-                                                        : nullptr;
+    void* orig_ptr = (orig_direct && orig_direct != repl_egl) ? orig_direct
+                   : (orig_app && orig_app != repl_egl)       ? orig_app
+                   : (orig_rt && orig_rt != repl_egl)         ? orig_rt
+                                                              : nullptr;
     if (orig_ptr != nullptr && !g_orig_egl_swap.load(std::memory_order_acquire)) {
         g_orig_egl_swap.store(reinterpret_cast<EglSwapBuffersFn>(orig_ptr), std::memory_order_release);
     } else if (!g_orig_egl_swap.load(std::memory_order_acquire)) {
@@ -142,18 +157,21 @@ void install_graphics_and_input_hooks() {
         }
     }
 
-    const size_t total_egl = app_count + rt_count;
+    const size_t total_egl = app_count + direct_count + rt_count;
     if (total_egl > 0) {
         g_egl_hook_count.store(total_egl, std::memory_order_release);
     }
 
-    const size_t input_count = InputHook::install(&handle_touch_event);
+    const size_t input_count = InputHook::hooked_slot_count() > 0
+                                   ? InputHook::hooked_slot_count()
+                                   : InputHook::install(&handle_touch_event);
 
     __android_log_print(
         ANDROID_LOG_INFO,
         kLogTag,
-        "Installed hooks: egl(app=%zu rt=%zu orig=%p) input=%zu",
+        "Installed hooks: egl(app=%zu direct=%zu rt=%zu orig=%p) input=%zu",
         app_count,
+        direct_count,
         rt_count,
         orig_ptr,
         input_count);
@@ -163,6 +181,9 @@ void restore_hooks() {
     InputHook::uninstall();
     if (auto orig = g_orig_egl_swap.load(std::memory_order_acquire)) {
         HookEngine::hook_plt_symbol("", "eglSwapBuffers", reinterpret_cast<void*>(orig), nullptr);
+        if (const uintptr_t base = g_target_module_base.load(std::memory_order_acquire)) {
+            HookEngine::hook_module_plt_by_base(base, "eglSwapBuffers", reinterpret_cast<void*>(orig), nullptr);
+        }
         HookEngine::hook_plt_symbol(
             "libandroid_runtime.so", "eglSwapBuffers", reinterpret_cast<void*>(orig), nullptr);
     }
@@ -184,39 +205,39 @@ void worker_loop() {
 
     GameMemoryReader reader;
     bool cfg_ok = load_offsets_with_fallback(reader);
-    reader.attach_target();
+    bool target_egl_hooked = false;
+    if (reader.attach_target()) {
+        install_graphics_and_input_hooks(reader.module_base());
+        target_egl_hooked = true;
+    }
     publish_status(reader, cfg_ok);
 
-    auto start_time = std::chrono::steady_clock::now();
-    bool second_hook_pass_done = false;
-
     while (!g_stop_worker.load(std::memory_order_acquire)) {
-        if (!second_hook_pass_done) {
-            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                     std::chrono::steady_clock::now() - start_time)
-                                     .count();
-            if (elapsed >= 2500) {
-                // Re-scan once after game native engine libraries finish dlopen
-                install_graphics_and_input_hooks();
-                second_hook_pass_done = true;
-            }
-        }
-
         const bool want_reload =
             g_reload_requested.exchange(false, std::memory_order_acq_rel) ||
             g_menu.consume_reload_request();
         if (want_reload) {
             cfg_ok = load_offsets_with_fallback(reader);
-            reader.attach_target();
+            if (reader.attach_target()) {
+                install_graphics_and_input_hooks(reader.module_base());
+                target_egl_hooked = true;
+            }
             publish_status(reader, cfg_ok);
         }
 
         if (!reader.is_attached()) {
             if (reader.attach_target()) {
+                install_graphics_and_input_hooks(reader.module_base());
+                target_egl_hooked = true;
                 publish_status(reader, cfg_ok);
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(250));
             continue;
+        }
+
+        if (!target_egl_hooked) {
+            install_graphics_and_input_hooks(reader.module_base());
+            target_egl_hooked = true;
         }
 
         const OverlaySettings settings = g_menu.snapshot_settings();
