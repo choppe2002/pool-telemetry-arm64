@@ -3,6 +3,8 @@
 loader_arm64/build*/
 apk_pipeline/backup/
 apk_pipeline/dist/
+apk_pipeline/tools/
+apk_pipeline/ci_native/
 apk_pipeline/*.jks
 apk_pipeline/*.keystore
 plan.md

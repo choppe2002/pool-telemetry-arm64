@@ -27,7 +27,7 @@ on:
         default: "24"
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-native-arm64:
@@ -66,6 +66,21 @@ jobs:
             apk_pipeline/offsets.json
             apk_pipeline/LoaderBridge.smali
           if-no-files-found: error
+
+      - name: Publish libpool_telemetry.so to latest-arm64 release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if gh release view latest-arm64 --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload latest-arm64 loader_arm64/build_arm64/libpool_telemetry.so --repo "${{ github.repository }}" --clobber
+          else
+            gh release create latest-arm64 loader_arm64/build_arm64/libpool_telemetry.so \
+              --repo "${{ github.repository }}" \
+              --title "Latest ARM64 Native Module" \
+              --notes "Auto-built libpool_telemetry.so (arm64-v8a) from main"
+          fi
 
   repack-apk:
     needs: build-native-arm64
