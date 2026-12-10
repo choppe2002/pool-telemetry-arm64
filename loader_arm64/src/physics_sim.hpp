@@ -33,15 +33,17 @@ struct TrajectoryFrame {
     int32_t target_pocket_index = -1;
 };
 
+struct PhysicsParams {
+    int max_cue_bounces = 2;
+    int max_object_bounces = 3;
+    double cushion_restitution = 0.804;
+    double max_ray_length = 420.0;
+    double cue_deflection_preview_len = 72.0;
+};
+
 class PhysicsSolver {
 public:
-    struct Params {
-        int max_cue_bounces = 2;
-        int max_object_bounces = 3;
-        double cushion_restitution = 0.804;
-        double max_ray_length = 420.0;
-        double cue_deflection_preview_len = 72.0;
-    };
+    using Params = PhysicsParams;
 
     static TrajectoryFrame solve(const GameSnapshot& snap, const Params& params = Params{});
 

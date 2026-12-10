@@ -55,7 +55,7 @@ jobs:
           python3 apk_pipeline/repack_pipeline.py build-so --ndk-dir "$ANDROID_NDK_LATEST_HOME" --api "$API_LVL"
           ls -lh loader_arm64/build_arm64/libpool_telemetry.so
           file loader_arm64/build_arm64/libpool_telemetry.so
-          readelf -h loader_arm64/build_arm64/libpool_telemetry.so | head -n 12
+          readelf -h loader_arm64/build_arm64/libpool_telemetry.so
 
       - name: Upload libpool_telemetry.so artifact
         uses: actions/upload-artifact@v4
