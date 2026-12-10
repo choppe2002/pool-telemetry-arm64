@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <jni.h>
 #include <string_view>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
 
@@ -143,6 +144,8 @@ public:
 
         is_target_ = false;
         payload_fd_.reset();
+        expected_dev_ = 0;
+        expected_ino_ = 0;
 
         if (!args || !args->nice_name || !env_) {
             return;
@@ -191,19 +194,41 @@ public:
             return;
         }
 
-        if (!api_->exemptFd(incoming_fd.get())) {
+        struct stat pre_st{};
+        if (fstat(incoming_fd.get(), &pre_st) != 0) {
             __android_log_print(ANDROID_LOG_ERROR, kLogTag,
-                                "api->exemptFd(%d) failed; aborting payload handoff",
-                                incoming_fd.get());
+                                "fstat(%d) failed before handoff: errno=%d",
+                                incoming_fd.get(), errno);
             return;
         }
 
+        if (!api_->exemptFd(incoming_fd.get())) {
+            // Android 14-16 USAP / Zygisk Next does not populate fds_to_ignore during
+            // specializeAppProcess, so exemptFd() returns false while keeping the fd
+            // open. Retain it and verify (st_dev, st_ino) in postAppSpecialize.
+            __android_log_print(ANDROID_LOG_WARN, kLogTag,
+                                "api->exemptFd(%d) returned false (USAP/ZygiskNext); verifying (dev,ino) in postAppSpecialize",
+                                incoming_fd.get());
+        }
+
+        expected_dev_ = pre_st.st_dev;
+        expected_ino_ = pre_st.st_ino;
         payload_fd_ = std::move(incoming_fd);
     }
 
     void postAppSpecialize(const zygisk::AppSpecializeArgs* /*args*/) override {
         ScopedFd local_fd = std::move(payload_fd_);
         if (!is_target_ || !local_fd.valid()) {
+            return;
+        }
+
+        struct stat post_st{};
+        if (fstat(local_fd.get(), &post_st) != 0 ||
+            post_st.st_dev != expected_dev_ ||
+            post_st.st_ino != expected_ino_) {
+            __android_log_print(ANDROID_LOG_ERROR, kLogTag,
+                                "payload fd=%d closed or reassigned across specialization (errno=%d)",
+                                local_fd.get(), errno);
             return;
         }
 
@@ -230,6 +255,8 @@ private:
     zygisk::Api* api_ = nullptr;
     JNIEnv* env_ = nullptr;
     bool is_target_ = false;
+    dev_t expected_dev_ = 0;
+    ino_t expected_ino_ = 0;
     ScopedFd payload_fd_{};
 };
 

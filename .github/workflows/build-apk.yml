@@ -203,3 +203,18 @@ jobs:
           name: pool_telemetry_zygisk-arm64
           path: zygisk_loader/dist/pool_telemetry_zygisk-arm64.zip
           if-no-files-found: error
+
+      - name: Publish Zygisk module zip to latest-arm64 release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if gh release view latest-arm64 --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload latest-arm64 zygisk_loader/dist/pool_telemetry_zygisk-arm64.zip --repo "${{ github.repository }}" --clobber
+          else
+            gh release create latest-arm64 zygisk_loader/dist/pool_telemetry_zygisk-arm64.zip \
+              --repo "${{ github.repository }}" \
+              --title "Latest ARM64 Native Module" \
+              --notes "Auto-built arm64-v8a binaries and Zygisk module from main"
+          fi
