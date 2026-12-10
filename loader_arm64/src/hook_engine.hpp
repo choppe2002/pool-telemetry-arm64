@@ -42,7 +42,7 @@ public:
     // Restores original 16 bytes of an inline hook.
     static bool remove_inline_arm64(InlineHookRecord& record);
 
-private:
+    // Atomically swaps a GOT/data pointer slot with page-protection lift/restore and icache flush.
     static bool patch_pointer_atomic(uintptr_t slot_addr, void* new_val, void** out_old) noexcept;
 };
 

@@ -3,7 +3,6 @@
 #include "hook_engine.hpp"
 
 #include <android/log.h>
-#include <atomic>
 #include <cstring>
 #include <elf.h>
 #include <link.h>
@@ -84,22 +83,27 @@ int iterate_phdr_cb(struct dl_phdr_info* info, size_t /*size*/, void* data) {
     const Elf64_Rela* rela = nullptr;
     size_t rela_sz = 0;
 
+    auto resolve_dyn_ptr = [base = info->dlpi_addr](Elf64_Addr ptr) noexcept -> uintptr_t {
+        if (ptr == 0) return 0;
+        return (ptr < base) ? static_cast<uintptr_t>(base + ptr) : static_cast<uintptr_t>(ptr);
+    };
+
     for (; dyn->d_tag != DT_NULL; ++dyn) {
         switch (dyn->d_tag) {
             case DT_SYMTAB:
-                symtab = reinterpret_cast<const Elf64_Sym*>(dyn->d_un.d_ptr);
+                symtab = reinterpret_cast<const Elf64_Sym*>(resolve_dyn_ptr(dyn->d_un.d_ptr));
                 break;
             case DT_STRTAB:
-                strtab = reinterpret_cast<const char*>(dyn->d_un.d_ptr);
+                strtab = reinterpret_cast<const char*>(resolve_dyn_ptr(dyn->d_un.d_ptr));
                 break;
             case DT_JMPREL:
-                jmprel = reinterpret_cast<const Elf64_Rela*>(dyn->d_un.d_ptr);
+                jmprel = reinterpret_cast<const Elf64_Rela*>(resolve_dyn_ptr(dyn->d_un.d_ptr));
                 break;
             case DT_PLTRELSZ:
                 jmprel_sz = static_cast<size_t>(dyn->d_un.d_val);
                 break;
             case DT_RELA:
-                rela = reinterpret_cast<const Elf64_Rela*>(dyn->d_un.d_ptr);
+                rela = reinterpret_cast<const Elf64_Rela*>(resolve_dyn_ptr(dyn->d_un.d_ptr));
                 break;
             case DT_RELASZ:
                 rela_sz = static_cast<size_t>(dyn->d_un.d_val);
@@ -161,8 +165,8 @@ bool HookEngine::patch_pointer_atomic(uintptr_t slot_addr, void* new_val, void**
         return false;
     }
 
-    auto* slot = reinterpret_cast<std::atomic<void*>*>(slot_addr);
-    void* prev = slot->exchange(new_val, std::memory_order_acq_rel);
+    void** slot = reinterpret_cast<void**>(slot_addr);
+    void* prev = __atomic_exchange_n(slot, new_val, __ATOMIC_ACQ_REL);
     if (out_old) {
         *out_old = prev;
     }
