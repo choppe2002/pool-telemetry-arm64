@@ -71,45 +71,51 @@ struct PointerChainConfig {
 };
 
 struct OffsetConfig {
-    std::string target_library = "libgame-client";
-    std::string config_build_tag = "unconfigured";
+    std::string target_library = "libgame-BPM-GooglePlay-Gold-Release-Module-4098.so";
+    std::string config_build_tag = "56.36.2-4098";
+    std::string manager_symbol = "s_unique_identifier_ptr";
 
-    // Entry chain resolving the active GameManager / Table instance pointer
+    // Entry chain resolving the active GameManager instance pointer
     PointerChainConfig game_manager;
 
     // Field offsets relative to GameManager instance
-    intptr_t off_table_ptr = 0;
-    intptr_t off_state_manager_ptr = 0;
-    intptr_t off_game_state_enum = 0;
+    intptr_t off_table_ptr = 0x430;
+    intptr_t off_state_manager_ptr = 0x550;
+    intptr_t off_state_stack_ptr = 0x8;
+    intptr_t off_game_state_enum = 0x18;
     int32_t active_aim_state_value = 4;
 
     // Field offsets relative to Table instance
+    intptr_t off_balls_nsarray_ptr = 0x498;
     intptr_t off_balls_vector_begin = 0;
     intptr_t off_balls_vector_end = 0;
-    intptr_t off_cue_ptr = 0;
-    intptr_t off_table_bounds = 0; // Optional 4x double (minX, minY, maxX, maxY)
+    intptr_t off_table_bounds = 0x5d0; // MCRect: {origin_x, origin_y, width, height}
+
+    // Field offsets relative to GameManager / VisualCue / VisualEnglishControl
+    intptr_t off_cue_ptr = 0x500;             // GameManager::mVisualCue
+    intptr_t off_cue_guide_ptr = 0x3e8;       // VisualCue::mVisualGuide
+    intptr_t off_cue_angle = 0x28;            // VisualGuide::aimAngle
+    intptr_t off_cue_prev_angle = 0x450;      // VisualCue::mPreviousAngle fallback
+    intptr_t off_cue_power = 0x3f0;           // VisualCue::mPower
+    intptr_t off_english_control_ptr = 0x510; // GameManager::mVisualEnglishControl
+    intptr_t off_cue_spin_x = 0x3f8;          // VisualEnglishControl::mEnglish.x
+    intptr_t off_cue_spin_y = 0x400;          // VisualEnglishControl::mEnglish.y
 
     // Field offsets relative to each Ball instance
-    intptr_t off_ball_pos_x = 0;
-    intptr_t off_ball_pos_y = 8;
-    intptr_t off_ball_vel_x = 16;
-    intptr_t off_ball_vel_y = 24;
-    intptr_t off_ball_radius = 32;
-    intptr_t off_ball_id = 40;
-    intptr_t off_ball_state = 44;
-
-    // Field offsets relative to Cue instance
-    intptr_t off_cue_angle = 0;
-    intptr_t off_cue_spin_x = 8;
-    intptr_t off_cue_spin_y = 16;
-    intptr_t off_cue_power = 24;
+    intptr_t off_ball_pos_x = 0x20;
+    intptr_t off_ball_pos_y = 0x28;
+    intptr_t off_ball_vel_x = 0x30;
+    intptr_t off_ball_vel_y = 0x38;
+    intptr_t off_ball_radius = 0x40;
+    intptr_t off_ball_id = 0xb0;
+    intptr_t off_ball_state = 0xac;
 
     // Default table geometry & viewport projection calibration
     TableBounds default_table{};
     ViewportMapping viewport{};
 
     [[nodiscard]] bool has_valid_entry() const noexcept {
-        return game_manager.rva != 0 || !game_manager.aob_pattern.empty();
+        return !manager_symbol.empty() || game_manager.rva != 0 || !game_manager.aob_pattern.empty();
     }
 };
 

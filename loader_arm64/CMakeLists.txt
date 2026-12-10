@@ -17,6 +17,8 @@ add_library(pool_telemetry SHARED
     src/offsets.cpp
     src/physics_sim.cpp
     src/hook_engine.cpp
+    src/input_hook.cpp
+    src/overlay_menu.cpp
     src/gl_overlay.cpp
 )
 

@@ -1,7 +1,8 @@
 // loader_arm64/src/gl_overlay.cpp
-// C++20 | Android NDK arm64-v8a | GLES2 immediate-mode line & ring overlay renderer (<0.15ms/frame)
+// C++20 | Android NDK arm64-v8a | GLES2 trajectory & floating menu overlay renderer (<0.30ms/frame)
 #include "gl_overlay.hpp"
 
+#include <algorithm>
 #include <android/log.h>
 #include <cmath>
 #include <cstddef>
@@ -93,6 +94,14 @@ struct GlStateGuard {
     }
 };
 
+uint32_t remap_segment_color(uint32_t raw_rgba, ColorTheme theme) noexcept {
+    // Preserve crisp white cue ray; theme-map emerald/cyan/gold semantic colors
+    if (raw_rgba == 0x69F0AEEEu) return FloatingMenu::theme_accent_rgba(theme);
+    if (raw_rgba == 0x4FC3F7CCu) return FloatingMenu::theme_secondary_rgba(theme);
+    if (raw_rgba == 0xFFD740FFu) return FloatingMenu::theme_pocket_rgba(theme);
+    return raw_rgba;
+}
+
 } // namespace
 
 GlOverlayRenderer::~GlOverlayRenderer() {
@@ -119,7 +128,6 @@ bool GlOverlayRenderer::ensure_initialized(EGLContext ctx) {
         return true;
     }
 
-    // Context recreated by Activity lifecycle; reset handles cleanly
     if (bound_ctx_ != EGL_NO_CONTEXT && bound_ctx_ != ctx) {
         program_ = 0;
         vbo_ = 0;
@@ -166,15 +174,70 @@ void GlOverlayRenderer::world_to_ndc(
     out_y = vp.ndc_center_y + static_cast<float>(world.y) * vp.ndc_scale_y * y_sign;
 }
 
-void GlOverlayRenderer::unpack_rgba(uint32_t rgba, float& r, float& g, float& b, float& a) noexcept {
+void GlOverlayRenderer::unpack_rgba(
+    uint32_t rgba, float opacity_mul, float& r, float& g, float& b, float& a) noexcept {
     r = static_cast<float>((rgba >> 24) & 0xFFu) / 255.0f;
     g = static_cast<float>((rgba >> 16) & 0xFFu) / 255.0f;
     b = static_cast<float>((rgba >> 8) & 0xFFu) / 255.0f;
-    a = static_cast<float>(rgba & 0xFFu) / 255.0f;
+    a = std::clamp((static_cast<float>(rgba & 0xFFu) / 255.0f) * opacity_mul, 0.0f, 1.0f);
 }
 
-void GlOverlayRenderer::render(EGLDisplay dpy, EGLSurface surface, const TrajectoryFrame& frame) {
-    if (!frame.active || (frame.segments.empty() && frame.circles.empty())) {
+TrajectoryFrame GlOverlayRenderer::build_demo_frame(const OverlaySettings& settings) {
+    TrajectoryFrame demo{};
+    demo.active = true;
+    demo.viewport = ViewportMapping{};
+
+    const uint32_t col_accent = FloatingMenu::theme_accent_rgba(settings.theme);
+    const uint32_t col_sec = FloatingMenu::theme_secondary_rgba(settings.theme);
+    const uint32_t col_pocket = FloatingMenu::theme_pocket_rgba(settings.theme);
+    const uint32_t col_rail = (col_accent & 0xFFFFFF00u) | 0x44u;
+
+    // Subtle table rail bounds preview
+    demo.segments.push_back({{-127.0, -63.5}, {127.0, -63.5}, col_rail, 1.5f});
+    demo.segments.push_back({{127.0, -63.5}, {127.0, 63.5}, col_rail, 1.5f});
+    demo.segments.push_back({{127.0, 63.5}, {-127.0, 63.5}, col_rail, 1.5f});
+    demo.segments.push_back({{-127.0, 63.5}, {-127.0, -63.5}, col_rail, 1.5f});
+
+    if (settings.extended_guideline) {
+        demo.segments.push_back({{-58.0, -8.0}, {32.0, 22.0}, 0xF5F7FAEEu, settings.line_width_px});
+        demo.segments.push_back({{32.0, 22.0}, {118.0, 56.0}, col_accent, settings.line_width_px});
+        if (settings.max_bounces >= 1) {
+            demo.segments.push_back({{32.0, 22.0}, {76.0, -58.0}, col_sec, settings.line_width_px});
+        }
+        if (settings.max_bounces >= 2) {
+            demo.segments.push_back({{76.0, -58.0}, {118.0, 6.0}, col_sec, settings.line_width_px});
+        }
+    }
+
+    if (settings.ghost_ball_ring) {
+        demo.circles.push_back({{32.0, 22.0}, 3.800475, 0xFFFFFFDDu});
+    }
+    if (settings.pocket_highlight) {
+        demo.circles.push_back({{122.0, 58.0}, 8.0, col_pocket});
+    }
+    return demo;
+}
+
+void GlOverlayRenderer::render(
+    EGLDisplay dpy,
+    EGLSurface surface,
+    const TrajectoryFrame& frame,
+    const OverlaySettings& settings,
+    FloatingMenu* menu,
+    const RuntimeStatus& status) {
+    EGLint surf_w = 0;
+    EGLint surf_h = 0;
+    eglQuerySurface(dpy, surface, EGL_WIDTH, &surf_w);
+    eglQuerySurface(dpy, surface, EGL_HEIGHT, &surf_h);
+    if (surf_w < 480 || surf_h < 320) {
+        return;
+    }
+
+    const bool draw_live = settings.master_enabled && frame.active &&
+                           (!frame.segments.empty() || !frame.circles.empty());
+    const bool draw_demo = settings.master_enabled && !frame.active && settings.preview_demo;
+    const bool draw_menu = (menu != nullptr);
+    if (!draw_live && !draw_demo && !draw_menu) {
         return;
     }
 
@@ -183,47 +246,52 @@ void GlOverlayRenderer::render(EGLDisplay dpy, EGLSurface surface, const Traject
         return;
     }
 
-    EGLint surf_w = 0;
-    EGLint surf_h = 0;
-    eglQuerySurface(dpy, surface, EGL_WIDTH, &surf_w);
-    eglQuerySurface(dpy, surface, EGL_HEIGHT, &surf_h);
-    if (surf_w <= 0 || surf_h <= 0) {
-        return;
+    TrajectoryFrame demo_frame;
+    const TrajectoryFrame* active_frame = nullptr;
+    if (draw_live) {
+        active_frame = &frame;
+    } else if (draw_demo) {
+        demo_frame = build_demo_frame(settings);
+        active_frame = &demo_frame;
     }
 
-    // Build batched line geometry in CPU scratch buffer before mutating GL state
     vertex_scratch_.clear();
-
-    for (const auto& seg : frame.segments) {
-        float ax = 0.0f, ay = 0.0f, bx = 0.0f, by = 0.0f;
-        float r = 1.0f, g = 1.0f, b = 1.0f, a = 1.0f;
-        world_to_ndc(frame.viewport, seg.a, ax, ay);
-        world_to_ndc(frame.viewport, seg.b, bx, by);
-        unpack_rgba(seg.color_rgba, r, g, b, a);
-        vertex_scratch_.push_back({ax, ay, r, g, b, a});
-        vertex_scratch_.push_back({bx, by, r, g, b, a});
-    }
-
-    constexpr int kCircleSteps = 28;
-    constexpr double kTwoPi = 6.28318530717958647692;
-    for (const auto& c : frame.circles) {
-        float r = 1.0f, g = 1.0f, b = 1.0f, a = 1.0f;
-        unpack_rgba(c.color_rgba, r, g, b, a);
-        for (int i = 0; i < kCircleSteps; ++i) {
-            const double th0 = (kTwoPi * i) / kCircleSteps;
-            const double th1 = (kTwoPi * (i + 1)) / kCircleSteps;
-            Vec2d p0{c.center.x + std::cos(th0) * c.radius, c.center.y + std::sin(th0) * c.radius};
-            Vec2d p1{c.center.x + std::cos(th1) * c.radius, c.center.y + std::sin(th1) * c.radius};
-            float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
-            world_to_ndc(frame.viewport, p0, x0, y0);
-            world_to_ndc(frame.viewport, p1, x1, y1);
-            vertex_scratch_.push_back({x0, y0, r, g, b, a});
-            vertex_scratch_.push_back({x1, y1, r, g, b, a});
+    if (active_frame) {
+        if (settings.extended_guideline) {
+            for (const auto& seg : active_frame->segments) {
+                float ax = 0.0f, ay = 0.0f, bx = 0.0f, by = 0.0f;
+                float r = 1.0f, g = 1.0f, b = 1.0f, a = 1.0f;
+                world_to_ndc(active_frame->viewport, seg.a, ax, ay);
+                world_to_ndc(active_frame->viewport, seg.b, bx, by);
+                const uint32_t mapped = remap_segment_color(seg.color_rgba, settings.theme);
+                unpack_rgba(mapped, settings.opacity, r, g, b, a);
+                vertex_scratch_.push_back({ax, ay, r, g, b, a});
+                vertex_scratch_.push_back({bx, by, r, g, b, a});
+            }
         }
-    }
 
-    if (vertex_scratch_.empty()) {
-        return;
+        constexpr int kCircleSteps = 28;
+        constexpr double kTwoPi = 6.28318530717958647692;
+        for (const auto& c : active_frame->circles) {
+            const bool is_pocket_ring = (c.radius > 5.0);
+            if (is_pocket_ring && !settings.pocket_highlight) continue;
+            if (!is_pocket_ring && !settings.ghost_ball_ring) continue;
+
+            float r = 1.0f, g = 1.0f, b = 1.0f, a = 1.0f;
+            const uint32_t mapped = remap_segment_color(c.color_rgba, settings.theme);
+            unpack_rgba(mapped, settings.opacity, r, g, b, a);
+            for (int i = 0; i < kCircleSteps; ++i) {
+                const double th0 = (kTwoPi * i) / kCircleSteps;
+                const double th1 = (kTwoPi * (i + 1)) / kCircleSteps;
+                Vec2d p0{c.center.x + std::cos(th0) * c.radius, c.center.y + std::sin(th0) * c.radius};
+                Vec2d p1{c.center.x + std::cos(th1) * c.radius, c.center.y + std::sin(th1) * c.radius};
+                float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+                world_to_ndc(active_frame->viewport, p0, x0, y0);
+                world_to_ndc(active_frame->viewport, p1, x1, y1);
+                vertex_scratch_.push_back({x0, y0, r, g, b, a});
+                vertex_scratch_.push_back({x1, y1, r, g, b, a});
+            }
+        }
     }
 
     GlStateGuard guard;
@@ -233,39 +301,45 @@ void GlOverlayRenderer::render(EGLDisplay dpy, EGLSurface surface, const Traject
     glDisable(GL_CULL_FACE);
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    glLineWidth(2.5f);
 
-    glUseProgram(program_);
-    glBindBuffer(GL_ARRAY_BUFFER, vbo_);
-    glBufferData(
-        GL_ARRAY_BUFFER,
-        static_cast<GLsizeiptr>(vertex_scratch_.size() * sizeof(Vertex)),
-        vertex_scratch_.data(),
-        GL_STREAM_DRAW);
+    if (!vertex_scratch_.empty()) {
+        glLineWidth(std::clamp(settings.line_width_px, 1.0f, 6.0f));
+        glUseProgram(program_);
+        glBindBuffer(GL_ARRAY_BUFFER, vbo_);
+        glBufferData(
+            GL_ARRAY_BUFFER,
+            static_cast<GLsizeiptr>(vertex_scratch_.size() * sizeof(Vertex)),
+            vertex_scratch_.data(),
+            GL_STREAM_DRAW);
 
-    glEnableVertexAttribArray(static_cast<GLuint>(attr_pos_));
-    glEnableVertexAttribArray(static_cast<GLuint>(attr_col_));
+        glEnableVertexAttribArray(static_cast<GLuint>(attr_pos_));
+        glEnableVertexAttribArray(static_cast<GLuint>(attr_col_));
 
-    glVertexAttribPointer(
-        static_cast<GLuint>(attr_pos_),
-        2,
-        GL_FLOAT,
-        GL_FALSE,
-        static_cast<GLsizei>(sizeof(Vertex)),
-        reinterpret_cast<const void*>(offsetof(Vertex, x)));
+        glVertexAttribPointer(
+            static_cast<GLuint>(attr_pos_),
+            2,
+            GL_FLOAT,
+            GL_FALSE,
+            static_cast<GLsizei>(sizeof(Vertex)),
+            reinterpret_cast<const void*>(offsetof(Vertex, x)));
 
-    glVertexAttribPointer(
-        static_cast<GLuint>(attr_col_),
-        4,
-        GL_FLOAT,
-        GL_FALSE,
-        static_cast<GLsizei>(sizeof(Vertex)),
-        reinterpret_cast<const void*>(offsetof(Vertex, r)));
+        glVertexAttribPointer(
+            static_cast<GLuint>(attr_col_),
+            4,
+            GL_FLOAT,
+            GL_FALSE,
+            static_cast<GLsizei>(sizeof(Vertex)),
+            reinterpret_cast<const void*>(offsetof(Vertex, r)));
 
-    glDrawArrays(GL_LINES, 0, static_cast<GLsizei>(vertex_scratch_.size()));
+        glDrawArrays(GL_LINES, 0, static_cast<GLsizei>(vertex_scratch_.size()));
 
-    glDisableVertexAttribArray(static_cast<GLuint>(attr_pos_));
-    glDisableVertexAttribArray(static_cast<GLuint>(attr_col_));
+        glDisableVertexAttribArray(static_cast<GLuint>(attr_pos_));
+        glDisableVertexAttribArray(static_cast<GLuint>(attr_col_));
+    }
+
+    if (draw_menu) {
+        menu->render(surf_w, surf_h, status, program_, vbo_, attr_pos_, attr_col_);
+    }
 }
 
 } // namespace telemetry
