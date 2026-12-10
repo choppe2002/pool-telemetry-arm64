@@ -1,0 +1,146 @@
+# .github/workflows/build-apk.yml
+# GitHub Actions | ubuntu-latest | Android NDK arm64-v8a build + APK repackage & sign
+name: Build ARM64 Module & APK (v1)
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "GitHub Release tag containing base.apk (+ optional split_config.arm64_v8a.apk) — works on Private repos"
+        required: false
+        default: ""
+      base_apk_url:
+        description: "Direct download URL for base.apk (alternative to release_tag)"
+        required: false
+        default: ""
+      split_arm64_url:
+        description: "Direct download URL for split_config.arm64_v8a.apk (optional)"
+        required: false
+        default: ""
+      android_api:
+        description: "Android NDK API level"
+        required: false
+        default: "24"
+
+permissions:
+  contents: read
+
+jobs:
+  build-native-arm64:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Android NDK & CMake toolchain
+        run: |
+          set -euo pipefail
+          echo "ANDROID_HOME=${ANDROID_HOME:-}"
+          echo "ANDROID_NDK_LATEST_HOME=${ANDROID_NDK_LATEST_HOME:-}"
+          if [ -z "${ANDROID_NDK_LATEST_HOME:-}" ] || [ ! -d "${ANDROID_NDK_LATEST_HOME}" ]; then
+            NDK_DIR=$(find "${ANDROID_HOME}/ndk" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)
+            echo "ANDROID_NDK_LATEST_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
+          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build
+
+      - name: Build libpool_telemetry.so (arm64-v8a)
+        run: |
+          set -euo pipefail
+          API_LVL="${{ github.event.inputs.android_api || '24' }}"
+          python3 apk_pipeline/repack_pipeline.py build-so --ndk-dir "$ANDROID_NDK_LATEST_HOME" --api "$API_LVL"
+          ls -lh loader_arm64/build_arm64/libpool_telemetry.so
+          file loader_arm64/build_arm64/libpool_telemetry.so
+          readelf -h loader_arm64/build_arm64/libpool_telemetry.so | head -n 12
+
+      - name: Upload libpool_telemetry.so artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: libpool_telemetry-arm64-v8a
+          path: |
+            loader_arm64/build_arm64/libpool_telemetry.so
+            apk_pipeline/offsets.json
+            apk_pipeline/LoaderBridge.smali
+          if-no-files-found: error
+
+  repack-apk:
+    needs: build-native-arm64
+    runs-on: ubuntu-latest
+    if: >-
+      (github.event_name == 'workflow_dispatch' && (github.event.inputs.release_tag != '' || github.event.inputs.base_apk_url != '')) ||
+      vars.INPUT_RELEASE_TAG != '' ||
+      vars.BASE_APK_URL != ''
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built libpool_telemetry.so
+        uses: actions/download-artifact@v4
+        with:
+          name: libpool_telemetry-arm64-v8a
+          path: ci_native
+
+      - name: Install apktool
+        run: |
+          set -euo pipefail
+          APKTOOL_VER="2.10.0"
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL "https://raw.githubusercontent.com/iBotPeaches/Apktool/v${APKTOOL_VER}/scripts/linux/apktool" -o "$HOME/.local/bin/apktool"
+          curl -fsSL "https://github.com/iBotPeaches/Apktool/releases/download/v${APKTOOL_VER}/apktool_${APKTOOL_VER}.jar" -o "$HOME/.local/bin/apktool.jar"
+          chmod +x "$HOME/.local/bin/apktool"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/apktool" --version
+
+      - name: Fetch input APK(s)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event.inputs.release_tag || vars.INPUT_RELEASE_TAG }}
+          BASE_URL: ${{ github.event.inputs.base_apk_url || vars.BASE_APK_URL }}
+          SPLIT_URL: ${{ github.event.inputs.split_arm64_url || vars.SPLIT_ARM64_URL }}
+        run: |
+          set -euo pipefail
+          mkdir -p ci_inputs
+          if [ -n "$RELEASE_TAG" ]; then
+            gh release download "$RELEASE_TAG" --repo "${{ github.repository }}" --dir ci_inputs --pattern "*.apk"
+          else
+            curl -fsSL "$BASE_URL" -o ci_inputs/base.apk
+            if [ -n "$SPLIT_URL" ]; then
+              curl -fsSL "$SPLIT_URL" -o ci_inputs/split_config.arm64_v8a.apk
+            fi
+          fi
+          ls -lh ci_inputs
+
+      - name: Repackage & sign APK(s)
+        run: |
+          set -euo pipefail
+          SO_PATH=$(find ci_native -name libpool_telemetry.so | head -n 1)
+          BASE_APK="ci_inputs/base.apk"
+          if [ ! -f "$BASE_APK" ]; then
+            BASE_APK=$(find ci_inputs -maxdepth 1 -name "*.apk" | sort | head -n 1)
+          fi
+          EXTRA_ARGS=()
+          for f in ci_inputs/*.apk; do
+            if [ "$f" != "$BASE_APK" ]; then
+              EXTRA_ARGS+=(--split-apk "$f")
+            fi
+          done
+          python3 apk_pipeline/repack_pipeline.py repack \
+            --base-apk "$BASE_APK" \
+            "${EXTRA_ARGS[@]}" \
+            --so-path "$SO_PATH" \
+            --out-dir ci_dist \
+            --skip-install
+          cp apk_pipeline/offsets.json ci_dist/offsets.json
+          cp apk_pipeline/install_from_ci.ps1 ci_dist/install_from_ci.ps1
+          ls -lh ci_dist
+
+      - name: Upload signed APK bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: repackaged-8ballpool-arm64-v8a
+          path: ci_dist/
+          if-no-files-found: error

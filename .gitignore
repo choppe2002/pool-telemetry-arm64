@@ -1,0 +1,13 @@
+# .gitignore
+# Build outputs, local notes, secrets, and pulled device binaries
+loader_arm64/build*/
+apk_pipeline/backup/
+apk_pipeline/dist/
+apk_pipeline/*.jks
+apk_pipeline/*.keystore
+plan.md
+stage.txt
+.ag_buf.txt
+__pycache__/
+*.pyc
+*.orig
