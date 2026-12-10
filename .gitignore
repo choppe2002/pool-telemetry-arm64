@@ -1,6 +1,8 @@
 # .gitignore
 # Build outputs, local notes, secrets, and pulled device binaries
 loader_arm64/build*/
+zygisk_loader/build*/
+zygisk_loader/dist/
 apk_pipeline/backup/
 apk_pipeline/dist/
 apk_pipeline/tools/
