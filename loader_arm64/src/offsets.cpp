@@ -9,6 +9,7 @@
 #include <dlfcn.h>
 #include <fstream>
 #include <sstream>
+#include <utility>
 
 namespace telemetry {
 
@@ -226,17 +227,17 @@ std::optional<ModuleView> find_decrypted_game_module() {
 
     for (const auto& r : regions) {
         if ((r.perms & 4u) == 0) continue; // require executable
-        if (r.pathname.find("eightballpool") == std::string::npos) continue;
-        if (r.pathname.find(".apk") != std::string::npos ||
-            r.pathname.find(".jar") != std::string::npos ||
-            r.pathname.find(".vdex") != std::string::npos ||
-            r.pathname.find(".odex") != std::string::npos) {
+        if (r.path.find("eightballpool") == std::string::npos) continue;
+        if (r.path.find(".apk") != std::string::npos ||
+            r.path.find(".jar") != std::string::npos ||
+            r.path.find(".vdex") != std::string::npos ||
+            r.path.find(".odex") != std::string::npos) {
             continue;
         }
         const size_t span = static_cast<size_t>(r.end - r.start);
         if (span > best_exec_span && span >= (32u * 1024u * 1024u)) {
             best_exec_span = span;
-            best_path = r.pathname;
+            best_path = r.path;
         }
     }
 
@@ -247,7 +248,7 @@ std::optional<ModuleView> find_decrypted_game_module() {
     ModuleView mod{};
     mod.name = best_path;
     for (const auto& r : regions) {
-        if (r.pathname != best_path) continue;
+        if (r.path != best_path) continue;
         if (mod.base == 0 || r.start < mod.base) mod.base = r.start;
         if (r.end > mod.end) mod.end = r.end;
         mod.regions.push_back(r);
